@@ -1,0 +1,74 @@
+name: request_logs_function.yml
+on:
+  workflow_call:
+    inputs:
+      gitlab_pipeline_id:
+        type: string
+
+
+jobs:
+  prepare_json_file:
+    runs-on: ubuntu-latest
+    outputs:
+      json_configs: ${{ steps.CONFIGS.outputs.JSON}}
+    steps:
+      - name: checkout code
+        uses: actions/checkout@v7
+
+      - name: Create .env file
+        uses: SpicyPizza/create-envfile@v2.0.3
+        with:
+          envkey_PROJECT_ID: ${{ secrets.PROJECT_ID }}
+          envkey_GITLAB_API_KEY: ${{ secrets.GITLAB_PROJECT_ACCESS_TOKEN}}
+          file_name: .env
+          fail_on_empty: false
+          sort_keys: false
+
+      - name: set up python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: installing dependencies
+        run: |
+          pip install -r logs-requirements.txt
+
+      - name: run python script
+        id: CONFIGS
+        run: |
+          python create_json_file.py ${{inputs.gitlab_pipeline_id}}
+          echo "JSON=$(jq -c . job_data.json)" >> $GITHUB_OUTPUT
+
+  job_generation:
+    needs: prepare_json_file
+    runs-on: ubuntu-latest
+    name: "${{matrix.item.stage}}-${{matrix.item.name}}"
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJSON(needs.prepare_json_file.outputs.json_configs)}}
+    steps:
+      - name: checkout code
+        uses: actions/checkout@v7
+
+      - name: Create .env file
+        uses: SpicyPizza/create-envfile@v2.0.3
+        with:
+          envkey_PROJECT_ID: ${{ secrets.PROJECT_ID }}
+          envkey_GITLAB_API_KEY: ${{ secrets.GITLAB_PROJECT_ACCESS_TOKEN}}
+          file_name: .env
+          fail_on_empty: false
+          sort_keys: false
+
+      - name: set up python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: installing dependencies
+        run: |
+          pip install -r logs-requirements.txt
+
+      - name: run python script
+        run: |
+          python -u request_logs.py ${{matrix.item.id}} 2>&1

@@ -1,0 +1,11 @@
+name: heck_xsec_processes_mg7_gitlab_logs.yml
+on:
+  workflow_dispatch:
+    inputs:
+      gitlab_pipeline_id:
+jobs:
+  request_log_files:
+    uses: ./.github/workflows/request_logs_function.yml
+    secrets: inherit
+    with:
+      gitlab_pipeline_id: ${{inputs.gitlab_pipeline_id}}

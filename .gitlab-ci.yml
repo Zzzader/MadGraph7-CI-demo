@@ -1,0 +1,16 @@
+stages:
+  - madspin_parallel
+  - check xsec_processes_mg7
+
+trigger-madspin-pipeline:
+  stage: madspin_parallel
+  trigger:
+    include: .gitlab-pipelines/madspin_parallel-gitlab.yml
+    strategy: mirror
+
+trigger-xsec-pipeline:
+  stage: madspin_parallel
+  trigger:
+    include: .gitlab-pipelines/check_xsec_processes_mg7-gitlab.yml
+    strategy: mirror
+
