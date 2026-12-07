@@ -1,4 +1,4 @@
-name: heck_xsec_processes_mg7_gitlab_logs.yml
+name: check_xsec_processes_mg7_gitlab_logs.yml
 on:
   workflow_dispatch:
     inputs:
