@@ -4,13 +4,13 @@ stages:
 
 check_xsec_processes:
   stage: check-xsec
-  image: $CI_REGISTRY_IMAGE/ci-python-env:3.13
+  image: $CI_REGISTRY_IMAGE/madgraph7-design-install-demo:latest
   script:
     echo "tbc..."
 
 xsec_summary:
   stage: check-xsec
-  image: $CI_REGISTRY_IMAGE/ci-python-env:3.13
+  image: $CI_REGISTRY_IMAGE/madgraph7-design-install-demo:latest
   script:
     echo "tbc..."
 
