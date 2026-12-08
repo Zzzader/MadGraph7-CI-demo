@@ -1,13 +1,128 @@
+# GitLab translation of .github/workflows/madspin_parallel.yml (MadSpin parallel factory).
+#
+# Runs as a child pipeline of .gitlab-ci.yml, which GitHub triggers through
+# .github/workflows/trigger-gitlab.yml. The GitHub on:/paths-ignore/draft gating
+# therefore stays on the GitHub side.
+#
+# The workflow_dispatch inputs become the variables below. Override them on the
+# trigger call (-F "variables[MADSPIN_TEST_NEVENTS]=20000") or in "Run pipeline".
+# A child pipeline only receives them if the parent trigger job sets
+# `forward: pipeline_variables: true`.
+
 stages:
+  - setup
   - madspin
   - notif
 
-factory:
-  stage: madspin
-  image: $CI_REGISTRY_IMAGE/ci-python-env:3.13
-  script:
-    echo "tbc..."
+variables:
+  MADSPIN_TEST_NEVENTS: "10000"      # events per production sample
+  MADSPIN_TEST_EFF_TOL: "0.15"       # relative tolerance for the efficiency-pair checks
+  MADSPIN_TEST_NB_CORE: "8"          # cores for test_short_madspin_multicore
+  MADSPIN_IDENTITY_NEVENTS: "800"    # events for the unweighting identity / resolution tests
+  # GitLab caches must live in the project dir. ~/.cache/HEPtools is symlinked
+  # to it, so the paths baked into the build match what MG5 is configured with.
+  HEPTOOLS_DIR: "$CI_PROJECT_DIR/.heptools"
+  # The shared scripts in .github/actions read these GitHub runner variables.
+  GITHUB_WORKSPACE: "$CI_PROJECT_DIR"
+  RUNNER_NAME: "$CI_RUNNER_DESCRIPTION"
+  RUNNER_TEMP: "/tmp"
+  GITHUB_OUTPUT: ""
 
+# Shared setup. Replaces the checkout_mg5, restore_heptools_core and
+# restore-pip-cache composite actions.
+.mg5_env:
+  image: $CI_REGISTRY_IMAGE/ci-python-env:3.13
+  interruptible: true   # with "auto-cancel redundant pipelines", like concurrency.cancel-in-progress
+  cache:
+    key:
+      prefix: heptools-core-v2
+      files:
+        - .github/actions/selfhosted_heptools/build_heptools.sh
+    paths:
+      - .heptools/
+    policy: pull
+  before_script:
+    # The python:3.13 base image has gcc/g++/make/autotools but no Fortran
+    # compiler or cmake. Moving these into the Dockerfile would save time on every job.
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends gfortran cmake rsync > /dev/null
+    - mkdir -p "$HEPTOOLS_DIR" ~/.cache && ln -sfn "$HEPTOOLS_DIR" ~/.cache/HEPtools
+    # checkout_mg5
+    - cp input/.mg7_configuration_default.txt input/mg7_configuration.txt
+    - cp Template/LO/Source/.make_opts Template/LO/Source/make_opts
+    # lhapdf + pythia8/hepmc setup (restore_heptools_lhapdf / _pythia8 with setup_only)
+    - |
+      HEP="$HOME/.cache/HEPtools"
+      {
+        echo "heptools_install_dir=$HEP"
+        echo "lhapdf = $HEP/bin/lhapdf-config"
+        echo "lhapdf_py3 = $HEP/bin/lhapdf-config"
+        echo "pythia8_path = $HEP/pythia8"
+        echo "hepmc_path = $HEP/hepmc"
+      } >> input/mg7_configuration.txt
+      export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:$HEP/lhapdf6_py3/lib:$HEP/lib"
+      for d in "$HEP"/lhapdf6_py3/lib*/python3*/*-packages; do
+        [ -d "$d" ] && export PYTHONPATH="${PYTHONPATH:-}:$d"
+      done
+    # restore-pip-cache: numpy comes from the image, f2py from numpy needs meson+ninja
+    - pip install -q meson ninja
+    - echo "f2py_compiler = $(command -v f2py)" >> input/mg7_configuration.txt
+
+# Builds lhapdf (with its PDF sets) and pythia8/hepmc once and saves them in the
+# GitLab cache. A warm cache makes this job take seconds. The GitHub workflow
+# restores a cache that warm_cache.yml built instead.
+heptools_core:
+  extends: .mg5_env
+  stage: setup
+  cache:
+    key:
+      prefix: heptools-core-v2
+      files:
+        - .github/actions/selfhosted_heptools/build_heptools.sh
+    paths:
+      - .heptools/
+    policy: pull-push
+  script:
+    - bash .github/actions/selfhosted_heptools/build_heptools.sh lhapdf pythia8
+    - |
+      if [ ! -x ~/.cache/HEPtools/bin/lhapdf-config ] || [ ! -d ~/.cache/HEPtools/pythia8 ]; then
+        echo "ERROR: the core HEPtools cache could not be restored (see the warnings of the restore steps, e.g. 'Egress is over the account limit'): re-run the job"
+        exit 1
+      fi
+#ONLY THE LAST PART IS IMPLEMENTED FROM THE HEPSTOOLS CORE ACTION
+madspin_factory:
+  extends: .mg5_env
+  stage: madspin
+  needs: [heptools_core]
+  # GitLab matrix jobs never cancel each other, which matches fail-fast: false.
+  parallel:
+    matrix:
+      - TEST:
+          - test_short_madspin_ttbar
+          - test_short_madspin_singletop
+          - test_short_madspin_zz
+          - test_short_madspin_multicore
+          # `set unweighting`: the four accept/reject schemes. The first two are
+          # deterministic (a per-chain weight identity, and the mode each run
+          # resolved to) and run on a few hundred events; the third is the
+          # statistical lineshape comparison and carries the real event count.
+          - test_short_madspin_unweighting_identity
+          - test_short_madspin_unweighting_resolution
+          - test_long_madspin_unweighting_consistency
+  script:
+    - ./tests/test_manager.py "$TEST" -pP -t0 -l INFO
+  # Replaces "Upload logs on failure". Artifacts must be inside the project dir,
+  # so the logs are copied out of /tmp first.
+  after_script:
+    - mkdir -p madspin-logs
+    - |
+      find /tmp -path '/tmp/msfactory_*' \( -name '*.log' -o -name 'madspin_card.dat' \) \
+        -exec cp --parents {} madspin-logs/ \; 2>/dev/null || true
+  artifacts:
+    name: "madspin-logs-$TEST"
+    when: on_failure
+    paths:
+      - madspin-logs/
+    expire_in: 1 week
 
 notif-job:
   stage: notif
@@ -22,5 +137,3 @@ notif-job:
         https://api.github.com/repos/$OWNER/$REPO/actions/workflows/$WORKFLOW1/dispatches \
         -d "{\"ref\":\"main\",\"inputs\":{\"gitlab_pipeline_id\":\"$CI_PIPELINE_ID\"}}")
     - echo $RESPONSE
-
-
