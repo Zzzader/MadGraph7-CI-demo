@@ -124,6 +124,8 @@ madspin_factory:
       - madspin-logs/
     expire_in: 1 week
 
+
+
 notif-job:
   stage: notif
   when: always
