@@ -82,12 +82,17 @@ heptools_core:
       - .heptools/
     policy: pull-push
   script:
+#THIS FOLLOWING COMMAND WHEN INSTALLING LHAPDF FAILS - SUSPECTING
     - bash .github/actions/selfhosted_heptools/build_heptools.sh lhapdf pythia8
     - |
       if [ ! -x ~/.cache/HEPtools/bin/lhapdf-config ] || [ ! -d ~/.cache/HEPtools/pythia8 ]; then
         echo "ERROR: the core HEPtools cache could not be restored (see the warnings of the restore steps, e.g. 'Egress is over the account limit'): re-run the job"
         exit 1
       fi
+  after_script:
+    - cat /builds/zcelik/madgraph7-design-install-demo/.heptools/lhapdf6_py3/lhapdf6_install.log || true
+
+
 #ONLY THE LAST PART IS IMPLEMENTED FROM THE HEPSTOOLS CORE ACTION
 madspin_factory:
   extends: .mg5_env
@@ -123,8 +128,6 @@ madspin_factory:
     paths:
       - madspin-logs/
     expire_in: 1 week
-
-
 
 notif-job:
   stage: notif
