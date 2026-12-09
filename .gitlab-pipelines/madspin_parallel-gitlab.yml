@@ -92,8 +92,6 @@ heptools_core:
   after_script:
     - cat /builds/zcelik/madgraph7-design-install-demo/.heptools/lhapdf6_py3/lhapdf6_install.log || true
 
-
-#ONLY THE LAST PART IS IMPLEMENTED FROM THE HEPSTOOLS CORE ACTION
 madspin_factory:
   extends: .mg5_env
   stage: madspin
