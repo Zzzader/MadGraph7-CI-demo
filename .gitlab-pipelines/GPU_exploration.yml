@@ -1,0 +1,10 @@
+stages:
+  - test
+
+test_job:
+  tags:
+    - k8-gpu
+  image: $CI_REGISTRY_IMAGE/ci-python-env:3.13
+  script:
+    - nvidia-smi
+    - echo "test"
