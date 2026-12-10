@@ -226,4 +226,3 @@ notif-job:
         https://api.github.com/repos/$OWNER/$REPO/actions/workflows/$WORKFLOW2/dispatches \
         -d "{\"ref\":\"main\",\"inputs\":{\"gitlab_pipeline_id\":\"$CI_PIPELINE_ID\"}}")
     - echo $RESPONSE
-  # set OWNER, REPO and WORKFLOW2 in the GitLab CI/CD variables
