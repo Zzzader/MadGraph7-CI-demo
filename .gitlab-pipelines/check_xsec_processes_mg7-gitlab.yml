@@ -1,18 +1,217 @@
+# GitLab translation of .github/workflows/check_xsec_processes_mg7.yml
+# (systematic cross-section tests, mg7).
+#
+# Regression test that MadGraph7 reproduces the reference cross-sections in
+# tests/acceptance_tests/check_xsec_processes_reference.json, one job per
+# section, through test_manager.py. Locally:
+#     ./tests/test_manager.py test_ttx_decay_.*_mg7 -pA -t0
+#
+# Runs as a child pipeline of .gitlab-ci.yml, which GitHub triggers through
+# .github/workflows/trigger-gitlab.yml. The GitHub on:/paths-ignore/draft/fork
+# gating therefore stays on the GitHub side.
+#
+# The workflow_dispatch inputs (tolerance, events) become the variables below.
+# Override them on the trigger call (-F "variables[MG7_XSEC_TOLERANCE]=0.02") or
+# in "Run pipeline". A child pipeline only receives them if the parent trigger
+# job sets `forward: pipeline_variables: true`.
+#
+# Not translated: the "Cancel the other CI runs of this commit" steps (they use
+# the gh CLI on GitHub runs). `interruptible: true` together with the project
+# setting "Auto-cancel redundant pipelines" replaces concurrency.cancel-in-progress.
+
 stages:
+  - setup
   - check-xsec
+  - summary
   - notif
 
-check_xsec_processes:
-  stage: check-xsec
-  image: $CI_REGISTRY_IMAGE/ci-python-env:3.13
-  script:
-    echo "tbc..."
+variables:
+  # Read by tests/acceptance_tests/test_check_xsec_processes_mg7.py
+  MG7_XSEC_TOLERANCE: "0.01"   # max allowed relative difference (0.01 = 1%)
+  MG7_XSEC_EVENTS: "10000"     # events per process (reference used 1M)
+  # PDF set the reference cross-sections are pinned to (install_lhapdf_pdfset)
+  PDFSET: "NNPDF23_lo_as_0130_qed"
+  # GitLab caches must live in the project dir. ~/.cache/HEPtools is symlinked
+  # to it, so the paths baked into the build match what MG5 is configured with.
+  HEPTOOLS_DIR: "$CI_PROJECT_DIR/.heptools"
+  LHAPDF_DATA_PATH: "$CI_PROJECT_DIR/.lhapdf_data"
+  # The shared scripts in .github/actions read these GitHub runner variables.
+  GITHUB_WORKSPACE: "$CI_PROJECT_DIR"
+  RUNNER_NAME: "$CI_RUNNER_DESCRIPTION"
+  RUNNER_TEMP: "/tmp"
+  GITHUB_OUTPUT: ""
 
-xsec_summary:
-  stage: check-xsec
+# Compilers and build tools missing from the python:3.13 base image. Moving
+# these into the Dockerfile would save time on every job.
+.build_tools:
   image: $CI_REGISTRY_IMAGE/ci-python-env:3.13
+  interruptible: true   # with "auto-cancel redundant pipelines", like concurrency.cancel-in-progress
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends gfortran cmake rsync > /dev/null
+
+.heptools_cache: &heptools_cache
+  key:
+    prefix: heptools-core-v2
+    files:
+      - .github/actions/selfhosted_heptools/build_heptools.sh
+  paths:
+    - .heptools/
+  policy: pull
+
+# Shared MG5 setup. Replaces the checkout_mg5, restore_heptools_core and
+# restore-pip-cache composite actions.
+.mg5_env:
+  extends: .build_tools
+  cache:
+    - *heptools_cache
+  before_script:
+    - !reference [.build_tools, before_script]
+    - mkdir -p "$HEPTOOLS_DIR" ~/.cache && ln -sfn "$HEPTOOLS_DIR" ~/.cache/HEPtools
+    # checkout_mg5
+    - cp input/.mg7_configuration_default.txt input/mg7_configuration.txt
+    - cp Template/LO/Source/.make_opts Template/LO/Source/make_opts
+    # lhapdf + pythia8/hepmc setup (restore_heptools_lhapdf / _pythia8 with setup_only)
+    - |
+      HEP="$HOME/.cache/HEPtools"
+      {
+        echo "heptools_install_dir=$HEP"
+        echo "lhapdf = $HEP/bin/lhapdf-config"
+        echo "lhapdf_py3 = $HEP/bin/lhapdf-config"
+        echo "pythia8_path = $HEP/pythia8"
+        echo "hepmc_path = $HEP/hepmc"
+      } >> input/mg7_configuration.txt
+      export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:$HEP/lhapdf6_py3/lib:$HEP/lib"
+      for d in "$HEP"/lhapdf6_py3/lib*/python3*/*-packages; do
+        [ -d "$d" ] && export PYTHONPATH="${PYTHONPATH:-}:$d"
+      done
+    # restore-pip-cache: numpy comes from the image, f2py from numpy needs meson+ninja
+    - pip install -q meson ninja
+    - echo "f2py_compiler = $(command -v f2py)" >> input/mg7_configuration.txt
+
+# Builds lhapdf and pythia8/hepmc once and saves them in the GitLab cache
+# (same key as madspin_parallel-gitlab.yml, so the two pipelines share it).
+heptools_core:
+  extends: .mg5_env
+  stage: setup
+  cache:
+    - <<: *heptools_cache
+      policy: pull-push
   script:
-    echo "tbc..."
+    - bash .github/actions/selfhosted_heptools/build_heptools.sh lhapdf pythia8
+    - |
+      if [ ! -x ~/.cache/HEPtools/bin/lhapdf-config ] || [ ! -d ~/.cache/HEPtools/pythia8 ]; then
+        echo "ERROR: the core HEPtools could not be built or restored: re-run the job"
+        exit 1
+      fi
+  after_script:
+    - cat "$HEPTOOLS_DIR/lhapdf6_py3/lhapdf6_install.log" || true
+
+# Replaces the build_madspace job + composite action. The install is cached on
+# the madspace sources (the key changes whenever a file under madspace/ changes)
+# and handed to the test jobs as a tarball artifact, which keeps the symlinks of
+# the shared libraries.
+build_madspace:
+  extends: .build_tools
+  stage: setup
+  cache:
+    key:
+      prefix: madspace-simd-py313
+      files:
+        - madspace/**/*
+    paths:
+      - madspace/install/
+    policy: pull-push
+  script:
+    - |
+      if [ -d madspace/install ] && [ -n "$(ls -A madspace/install)" ]; then
+        echo "madspace install restored from the cache, not rebuilding"
+      else
+        # ENABLE_OPENBLAS=ON links OpenBLAS statically, so the install is
+        # self-contained. --target is the prefix the mg7 runtime expects.
+        python3 -m pip install --upgrade pip packaging
+        python3 -m pip install ./madspace \
+          -Ccmake.define.ENABLE_OPENBLAS=ON \
+          -Ccmake.define.ENABLE_SIMD=ON \
+          --target="$CI_PROJECT_DIR/madspace/install"
+      fi
+    - tar -C madspace -czf madspace-install.tgz install
+  artifacts:
+    paths:
+      - madspace-install.tgz
+    expire_in: 1 day
+
+check_xsec_processes:
+  extends: .mg5_env
+  stage: check-xsec
+  needs:
+    - job: heptools_core
+      artifacts: false
+    - job: build_madspace
+      artifacts: true
+  cache:
+    - *heptools_cache
+    # install_lhapdf_pdfset: the PDF grid the mg7 runtime reads directly
+    - key: lhapdf-data-$PDFSET
+      paths:
+        - .lhapdf_data/
+      policy: pull-push
+  # Each job runs every process in the selected section and fails if any
+  # process exceeds the tolerance. GitLab matrix jobs never cancel each other,
+  # which matches fail-fast: false.
+  #   decay_cuts: [cuts] cut_decays false/true on decay chains
+  #   lepton_collider: leptonic beams (no PDF), jets in the final state
+  parallel:
+    matrix:
+      - SECTION: [3jets, ttx1j, ttx2j, ttx_decay, dy1j, dy2j, decay_cuts, lepton_collider]
+  variables:
+    MG7_XSEC_RESULTS_DIR: "$CI_PROJECT_DIR/xsec_results/$SECTION"
+  script:
+    # install_madspace: unpack the build_madspace install, put it on PYTHONPATH
+    - tar -C madspace -xzf madspace-install.tgz
+    - export PYTHONPATH="$CI_PROJECT_DIR/madspace/install:${PYTHONPATH:-}"
+    # install_lhapdf_pdfset (only on cache miss)
+    - |
+      if [ ! -f "$LHAPDF_DATA_PATH/$PDFSET/${PDFSET}_0000.dat" ]; then
+        python3 -m pip install -q lhapdf-management
+        mkdir -p "$LHAPDF_DATA_PATH"
+        lhapdf-management update --init
+        lhapdf-management install "$PDFSET"
+      fi
+    - mkdir -p "$MG7_XSEC_RESULTS_DIR"
+    - ./tests/test_manager.py "test_${SECTION}_.*_mg7" -pA -t0 -l INFO
+  # Uploaded even if the test failed, so a crashed/timed-out section still
+  # contributes whatever per-process results it recorded before dying.
+  artifacts:
+    name: "xsec-results-$SECTION"
+    when: always
+    paths:
+      - xsec_results/$SECTION/*.json
+    expire_in: 1 week
+
+# GitLab has no $GITHUB_STEP_SUMMARY: the markdown report is printed in the job
+# log and kept as an artifact (xsec_summary.md).
+xsec_summary:
+  image: $CI_REGISTRY_IMAGE/ci-python-env:3.13
+  stage: summary
+  when: always
+  needs:
+    - job: check_xsec_processes
+      artifacts: true
+  script:
+    - mkdir -p xsec_results
+    - |
+      python3 .github/scripts/build_xsec_summary.py \
+        tests/acceptance_tests/check_xsec_processes_reference.json \
+        xsec_results \
+        --tolerance "$MG7_XSEC_TOLERANCE" \
+        --events "$MG7_XSEC_EVENTS" \
+        > xsec_summary.md
+    - cat xsec_summary.md
+  artifacts:
+    when: always
+    paths:
+      - xsec_summary.md
+    expire_in: 1 week
 
 notif-job:
   stage: notif
@@ -27,6 +226,4 @@ notif-job:
         https://api.github.com/repos/$OWNER/$REPO/actions/workflows/$WORKFLOW2/dispatches \
         -d "{\"ref\":\"main\",\"inputs\":{\"gitlab_pipeline_id\":\"$CI_PIPELINE_ID\"}}")
     - echo $RESPONSE
-
-
-      #set owner, reoi and workflow in the gitlab variables
+  # set OWNER, REPO and WORKFLOW2 in the GitLab CI/CD variables
